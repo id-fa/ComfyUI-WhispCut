@@ -1,0 +1,10 @@
+__pycache__/
+*.py[codz]
+.ruff_cache/
+.venv
+venv/
+.vscode/
+docs/
+CLAUDE.md
+.claude/
+.claude.log/

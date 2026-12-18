@@ -1,0 +1,21 @@
+[project]
+name = "whispcut"
+version = "0.1.0"
+description = "Cut a video by its transcript: transcribes with Whisper and word-level forced alignment (the WhisperX method), lets you keep or remove ranges of words with a margin that snaps to silence, adjust every cut frame by frame with an audio preview."
+readme = "README.md"
+license = {text = "MIT license"}
+requires-python = ">=3.10"
+classifiers = []
+dependencies = [
+    "faster-whisper>=1.1.0",
+]
+
+[project.urls]
+Repository = "https://github.com/id-fa/ComfyUI-WhispCut"
+
+[tool.comfy]
+PublisherId = "id-fa"
+DisplayName = "WhispCut"
+Tags = []
+Repository = "https://github.com/id-fa/ComfyUI-WhispCut"
+includes = []
