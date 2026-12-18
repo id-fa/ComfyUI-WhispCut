@@ -12,7 +12,9 @@ HTTP routes registered at the bottom of this file.
 import asyncio
 import io
 import json
+import logging
 import os
+import threading
 import time
 from collections import OrderedDict
 from fractions import Fraction
@@ -407,7 +409,7 @@ def _claimed_frames(path):
 #
 # What the panel cannot get from the graph without queueing it: the file's
 # frame count and rate, an exact frame to look at, the waveform, the transcript
-# (cached, or made on request), the cut points for a selection of words, the
+# (cached, or made on request as a job the panel polls), the cut points for a selection of words, the
 # subtitle lines for the current cut, and a rendered subtitle to lay over the
 # preview.
 
@@ -549,6 +551,58 @@ def _subtitle_png(text, font, size, width, height):
     return data
 
 
+# Transcriptions started from the panel. A job outlives the request that
+# started it, so a reloaded page (or a second look after a dropped connection)
+# finds the work still running, or already done, instead of starting it again.
+_JOB_LIMIT = 32
+_jobs = OrderedDict()
+_jobs_guard = threading.Lock()
+
+
+def _job_key(path, model, language):
+    return (*video_source.file_key(path), model, language)
+
+
+def _new_job():
+    now = time.monotonic()
+    return {
+        "state": "running",
+        "text": "Starting…",
+        "done": 0,
+        "total": 0,
+        "error": "",
+        "started": now,
+        "stage": now,
+    }
+
+
+def _job_view(job):
+    now = time.monotonic()
+    return {
+        "state": job["state"],
+        "text": job["text"],
+        "done": job["done"],
+        "total": job["total"],
+        "error": job["error"],
+        "elapsed": round(now - job["started"], 1),
+        "stage_elapsed": round(now - job["stage"], 1),
+    }
+
+
+def _run_job(job, path, model, language, force):
+    def report(text, done, total):
+        if text != job["text"]:
+            job["stage"] = time.monotonic()
+        job.update(text=text, done=done, total=total)
+
+    try:
+        transcribe.transcribe(path, model, language, report, force=force)
+        job["state"] = "done"
+    except Exception as exc:
+        logging.exception("WhispCut: transcription failed")
+        job.update(state="error", error=str(exc) or type(exc).__name__)
+
+
 def _register_routes():
     try:
         from aiohttp import web
@@ -632,36 +686,46 @@ def _register_routes():
 
     @routes.post(f"{ROUTE}/transcribe")
     async def whispcut_transcribe(request):
+        # Starts the work and answers at once; the panel then polls `job`.
+        # One request held open for the whole transcription would have to
+        # outlast a model download of several minutes, and the browser's fetch
+        # (or anything between it and the server) gives up long before that.
         body = await body_of(request)
-        name = str(body.get("file", ""))
-        path = _resolve_file(name)
+        path = _resolve_file(str(body.get("file", "")))
         if path is None:
             return not_found()
         model = str(body.get("model", transcribe.DEFAULT_MODEL))
         language = str(body.get("language", "auto"))
-        last = [0.0]
+        if model not in transcribe.MODELS or language not in transcribe.LANGUAGES:
+            return bad_request(f"Unknown model or language: {model} / {language}")
+        key = _job_key(path, model, language)
+        with _jobs_guard:
+            job = _jobs.get(key)
+            if job is None or job["state"] != "running":
+                job = _jobs[key] = _new_job()
+                asyncio.get_running_loop().run_in_executor(
+                    None, _run_job, job, path, model, language, bool(body.get("force"))
+                )
+                while len(_jobs) > _JOB_LIMIT:
+                    stale = next((k for k, j in _jobs.items() if j["state"] != "running"), None)
+                    if stale is None:
+                        break
+                    del _jobs[stale]
+        return web.json_response(_job_view(job))
 
-        def report(text, done, total):
-            # From the worker thread; a few messages a second is plenty.
-            now = time.monotonic()
-            if total and done < total and now - last[0] < 0.2:
-                return
-            last[0] = now
-            instance.send_sync(
-                "whispcut.progress",
-                {"file": name, "text": text, "done": done, "total": total},
-            )
-
-        def work():
-            transcript = transcribe.transcribe(
-                path, model, language, report, force=bool(body.get("force"))
-            )
-            return _panel_transcript(path, transcript)
-
-        try:
-            return web.json_response({"transcribed": True, **(await run(work))})
-        except Exception as exc:
-            return bad_request(str(exc))
+    @routes.get(f"{ROUTE}/job")
+    async def whispcut_job(request):
+        path = _resolve_file(request.query.get("file", ""))
+        if path is None:
+            return not_found()
+        key = _job_key(
+            path,
+            request.query.get("model", transcribe.DEFAULT_MODEL),
+            request.query.get("language", "auto"),
+        )
+        with _jobs_guard:
+            job = _jobs.get(key)
+        return web.json_response(_job_view(job) if job else {"state": "none"})
 
     @routes.post(f"{ROUTE}/snap")
     async def whispcut_snap(request):

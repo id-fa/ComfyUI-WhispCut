@@ -47,6 +47,8 @@ const NO_SPACE_LANGUAGES = ["ja", "zh"]
 // How long before a kept range ends the preview jumps to the next one, so the
 // first sound of the cut part is not heard.
 const SKIP_LOOKAHEAD = 0.015
+const JOB_POLL_MS = 800
+const JOB_MAX_MISSES = 40 // about half a minute of unanswered polls before giving up
 
 const MB = 1024 * 1024
 const DEFAULT_UPLOAD_LIMIT_MB = 100 // ComfyUI's --max-upload-size default
@@ -96,6 +98,15 @@ const STYLE = `
 .wc-progress.wc-known > div { background:${ACCENT}; animation:none; transition:width .2s; }
 .wc-busy .wc-progress { display:block; }
 .wc-busy .wc-status { color:${ACCENT}; }
+@keyframes wc-pulse { 50% { box-shadow:0 0 0 4px ${ACCENT}55; } }
+.wc-root button.wc-primary:not(:disabled) { background:${ACCENT}; color:#000; border-color:${ACCENT}; font-weight:600;
+  padding:3px 14px; animation:wc-pulse 1.6s ease-in-out infinite; }
+.wc-root button.wc-primary:not(:disabled):hover { background:#7dd3fc; }
+.wc-cta { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px; height:100%;
+  min-height:80px; cursor:default; text-align:center; }
+.wc-root .wc-cta button { font-size:15px; padding:7px 26px; }
+.wc-check { display:inline-flex; align-items:center; gap:4px; cursor:pointer; color:#ccc; }
+.wc-check input { width:auto; height:auto; margin:0; accent-color:${ACCENT}; cursor:pointer; }
 .wc-preview { position:relative; flex:1 1 0; min-height:120px; background:#000; border-radius:4px;
   overflow:hidden; display:flex; align-items:center; justify-content:center; }
 .wc-preview video, .wc-preview img.wc-still { max-width:100%; max-height:100%; width:100%; height:100%;
@@ -156,7 +167,7 @@ const STYLE = `
 .wc-w.wc-now { box-shadow:0 2px 0 #ff4d4d; }
 .wc-pause { color:#555; margin:0 .35em; font-size:11px; pointer-events:none; }
 .wc-words input.wc-edit { height:22px; font-size:14px; min-width:3em; }
-.wc-note { color:#777; font-size:12px; white-space:normal; cursor:default; }
+.wc-note { color:#777; font-size:12px; white-space:normal; word-break:normal; cursor:default; }
 `
 
 function el(tag, props = {}, children = []) {
@@ -494,7 +505,15 @@ class CutPanel {
         title: `${s > 0 ? "Forward" : "Back"} ${Math.abs(s)} second${Math.abs(s) === 1 ? "" : "s"}`,
         onclick: () => this.seek(this.frame + Math.sign(s) * Math.max(1, Math.round(Math.abs(s) * this.fps))),
       })
-    ui.skip = el("button", { text: "Skip cuts", onclick: () => this.toggleSkip() })
+    // A setting, not an action, so a checkbox: on, playback is the result.
+    ui.skip = el("input", { type: "checkbox", id: `wc-skip-${this.node.id}` })
+    ui.skip.checked = this.skipCuts
+    ui.skip.addEventListener("change", () => {
+      this.skipCuts = ui.skip.checked
+      this.saveNow()
+      this.refreshTransport()
+    })
+    ui.skipLabel = el("label", { class: "wc-check", for: ui.skip.id }, [ui.skip, el("span", { text: "skip cuts when playing" })])
     ui.zoomOut = el("button", { text: "−", title: "Zoom the timeline out (Ctrl+wheel over the bar)", onclick: () => this.zoomStep(1 / ZOOM_STEP) })
     ui.zoomIn = el("button", { text: "+", title: "Zoom the timeline in around the playhead (Ctrl+wheel over the bar zooms around the pointer)", onclick: () => this.zoomStep(ZOOM_STEP) })
     ui.zoomAll = el("button", { text: "All", title: "Show the whole file", onclick: () => this.setView(1, 0) })
@@ -519,7 +538,7 @@ class CutPanel {
       el("div", { class: "wc-row" }, [
         ui.frameInput,
         ui.time,
-        ui.skip,
+        ui.skipLabel,
         el("span", { class: "wc-grow" }),
         el("span", { class: "wc-muted", text: "Zoom" }),
         ui.zoomOut,
@@ -611,8 +630,6 @@ class CutPanel {
     this.bindWords(ui.words)
     root.appendChild(ui.words)
 
-    this.onProgress = (e) => this.onProgressEvent(e.detail)
-    api.addEventListener("whispcut.progress", this.onProgress)
   }
 
   buildThumb(edge) {
@@ -928,12 +945,6 @@ class CutPanel {
   toggleSound() {
     this.soundOn = !this.soundOn
     this.ui.video.muted = !this.soundOn
-    this.saveNow()
-    this.refreshTransport()
-  }
-
-  toggleSkip() {
-    this.skipCuts = !this.skipCuts
     this.saveNow()
     this.refreshTransport()
   }
@@ -1349,13 +1360,17 @@ class CutPanel {
     this.refreshTransport()
   }
 
-  onProgressEvent(d) {
-    if (!this.busy || !d || d.file !== this.file) return
+  // Shows where a running transcription job is. A stage without a count (a
+  // model loading, which on first use is a download of up to a few GB) shows
+  // how long it has been going, so a long download does not look like a hang.
+  showProgress(d) {
     const known = d.total > 0
     const ui = this.ui
     ui.progress.classList.toggle("wc-known", known)
     ui.progress.firstChild.style.width = known ? `${clamp((d.done / d.total) * 100, 0, 100)}%` : "100%"
-    this.setStatus(known ? `${d.text} ${Math.round(clamp((d.done / d.total) * 100, 0, 100))}%` : d.text)
+    const waited = d.stage_elapsed >= 3 ? ` ${Math.round(d.stage_elapsed)} s` : ""
+    const slow = !known && d.stage_elapsed >= 20 && /download/i.test(d.text) ? " — a first-time download can take several minutes" : ""
+    this.setStatus(known ? `${d.text} ${Math.round(clamp((d.done / d.total) * 100, 0, 100))}%` : `${d.text}${waited}${slow}`, false, !!slow)
   }
 
   transcriptParams() {
@@ -1367,6 +1382,9 @@ class CutPanel {
     if (!this.info) return
     const p = this.transcriptParams()
     const key = `${p.file}|${p.model}|${p.language}|${this.info.key}`
+    // Another model or language: stop following the job of the previous one
+    // (it carries on at the server and is found again when switching back).
+    if (this.busy && key !== this.transcriptKey) this.setBusy(false)
     this.transcriptKey = key
     try {
       const resp = await api.fetchApi(
@@ -1376,9 +1394,70 @@ class CutPanel {
       if (key !== this.transcriptKey) return
       if (!resp.ok) throw new Error(data.error || resp.statusText)
       this.setTranscript(data.transcribed ? data : null)
+      // A transcription started before the page was reloaded is picked up again.
+      if (!data.transcribed && !this.busy && (await this.jobState(p))?.state === "running" && key === this.transcriptKey) {
+        this.setBusy(true, "Transcribing…")
+        this.watchJob(p, key)
+      }
     } catch (err) {
       console.error("[WhispCut] transcript failed", err)
       if (key === this.transcriptKey) this.setStatus(`Transcript: ${err.message || err}`, true)
+    }
+  }
+
+  async jobState(p) {
+    const resp = await api.fetchApi(
+      `${ROUTE}/job?file=${encodeURIComponent(p.file)}&model=${encodeURIComponent(p.model)}&language=${encodeURIComponent(p.language)}`
+    )
+    const data = await resp.json().catch(() => ({}))
+    if (!resp.ok) throw new Error(data.error || resp.statusText)
+    return data
+  }
+
+  // Follows a transcription job to its end. The work runs on the server
+  // whatever happens to this page's requests, so a poll that fails is simply
+  // tried again; only a long silence is reported, and even then the job can
+  // be picked up later by pressing Transcribe.
+  async watchJob(p, key) {
+    let misses = 0
+    while (this.busy && key === this.transcriptKey) {
+      await new Promise((r) => setTimeout(r, JOB_POLL_MS))
+      if (!this.busy || key !== this.transcriptKey) return
+      let job
+      try {
+        job = await this.jobState(p)
+        misses = 0
+      } catch (err) {
+        if (++misses < JOB_MAX_MISSES) {
+          if (misses >= 3) this.setStatus("The server is not answering; still trying…")
+          continue
+        }
+        this.setBusy(false)
+        this.setStatus(
+          "Lost contact with the ComfyUI server. If it is still running, the transcription continues there: press Transcribe again to pick it up — nothing is downloaded or transcribed twice.",
+          true,
+          true
+        )
+        return
+      }
+      if (key !== this.transcriptKey) return
+      if (job.state === "running") {
+        this.showProgress(job)
+      } else if (job.state === "done") {
+        this.setBusy(false)
+        await this.fetchTranscript()
+        return
+      } else {
+        this.setBusy(false)
+        this.setStatus(
+          job.state === "error"
+            ? `Transcription failed: ${job.error} — if a download was interrupted, press Transcribe again; it resumes where it stopped.`
+            : "The transcription is no longer running on the server (was ComfyUI restarted?). Press Transcribe to start it again.",
+          true,
+          true
+        )
+        return
+      }
     }
   }
 
@@ -1390,17 +1469,15 @@ class CutPanel {
     const again = !!this.transcript
     this.setBusy(true, `Transcribing with ${p.model}…`)
     try {
-      const data = await this.postJSON("transcribe", { ...p, force: again })
-      if (key !== this.transcriptKey) return
-      this.setBusy(false)
-      this.setTranscript(data)
+      // Starts the job (or joins the one already running) and returns at once.
+      this.showProgress(await this.postJSON("transcribe", { ...p, force: again }))
     } catch (err) {
       console.error("[WhispCut] transcribe failed", err)
       this.setBusy(false)
-      this.setStatus(`Transcription failed: ${err.message || err}`, true, true)
-    } finally {
-      if (this.busy) this.setBusy(false)
+      this.setStatus(`Could not start the transcription: ${err.message || err}. Press Transcribe to try again.`, true, true)
+      return
     }
+    this.watchJob(p, key)
   }
 
   setTranscript(data) {
@@ -1459,11 +1536,29 @@ class CutPanel {
     this.editing = null
     box.classList.toggle("wc-spaced", this.spaced)
     if (!this.words.length) {
-      const text = !this.info
-        ? ""
-        : this.transcript
-          ? "No speech was found in this file."
-          : "Press Transcribe to turn the speech into words. Then drag across the words to select them and use Keep only / Delete."
+      if (this.info && !this.transcript && this.info.audio) {
+        // The first thing to do with a new file, so it is offered where the
+        // words will appear, not only as the small button above.
+        const button = el("button", {
+          class: "wc-primary",
+          text: this.busy ? "Transcribing…" : "Transcribe",
+          onclick: () => this.transcribe(),
+        })
+        button.disabled = this.busy
+        box.appendChild(
+          el("div", { class: "wc-cta" }, [
+            button,
+            el("div", {
+              class: "wc-note",
+              text: this.busy
+                ? "The words appear here when it is done."
+                : `Start here: turns the speech into words (${this.ws("model")}, ${this.ws("language")}). The first run downloads the models. Then drag across the words and use Keep only / Delete.`,
+            }),
+          ])
+        )
+        return
+      }
+      const text = !this.info ? "" : this.transcript ? "No speech was found in this file." : "This file has no audio track to transcribe."
       box.appendChild(el("div", { class: "wc-note", text }))
       return
     }
@@ -1859,13 +1954,19 @@ class CutPanel {
         : "Preview is muted; click to hear the audio"
     ui.volume.disabled = !ok || this.imageMode
     ui.volume.title = `Preview volume ${Math.round(this.volume * 100)}% — the preview only; the audio the node outputs is unchanged`
-    ui.skip.classList.toggle("wc-on", this.skipCuts)
+    ui.skip.checked = this.skipCuts
     ui.skip.disabled = !ok
-    ui.skip.title = this.skipCuts
-      ? "Playback jumps over the cut parts, so it plays as the result will. Click to play the whole file instead."
-      : "Playback runs through the whole file, cut parts included. Click to preview the result."
+    ui.skipLabel.title = this.skipCuts
+      ? "Playback jumps over the cut parts, so it plays as the result will. Untick to play the whole file."
+      : "Playback runs through the whole file, cut parts included. Tick to preview the result."
     ui.transcribe.disabled = !ok || this.busy || !this.info?.audio
     ui.transcribe.textContent = this.busy ? "Transcribing…" : this.transcript ? "Transcribe again" : "Transcribe"
+    ui.transcribe.classList.toggle("wc-primary", ok && !this.transcript && !this.busy)
+    // The empty transcript box carries the same button; keep it in step.
+    if (!this.words.length && this.wordsBusy !== this.busy) {
+      this.wordsBusy = this.busy
+      this.renderWords()
+    }
     ui.transcribe.title = !ok
       ? ""
       : !this.info.audio
@@ -2001,7 +2102,7 @@ class CutPanel {
   destroy() {
     this.pause()
     document.removeEventListener("wheel", this.onWheelCapture, { capture: true })
-    api.removeEventListener("whispcut.progress", this.onProgress)
+    this.busy = false // ends watchJob's loop
     this.abort?.abort()
     clearTimeout(this.saveTimer)
     clearTimeout(this.thumbTimer)

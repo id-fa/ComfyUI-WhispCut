@@ -13,6 +13,10 @@ One node, **WhispCut (Transcript Video Cutter)**: open a video, transcribe it, a
 - Outputs `VIDEO`, `IMAGE`, `AUDIO` and the subtitles as SRT text (`STRING`).
 - No subprocess calls anywhere in the package: decoding is PyAV, transcription runs in-process.
 
+![screenshot](docs/screenshot1.webp)
+
+![phrase deletion UI](docs/screenshot1_crop.webp)
+
 ## Install
 
 Clone into `ComfyUI/custom_nodes/` and install the one requirement:
